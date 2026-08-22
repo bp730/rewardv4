@@ -59,6 +59,15 @@ import {BalanceDelta} from "v4-core/src/types/BalanceDelta.sol";
 import {SwapParams} from "v4-core/src/types/PoolOperation.sol";
 import {TickMath} from "v4-core/src/libraries/TickMath.sol";
 
+import { IV4Router } from "@uniswap/v4-periphery/src/interfaces/IV4Router.sol";
+import { IUniversalRouter } from "@uniswap/universal-router/contracts/interfaces/IUniversalRouter.sol";
+import { Commands } from "@uniswap/universal-router/contracts/libraries/Commands.sol";
+import { IV4Router } from "@uniswap/v4-periphery/src/interfaces/IV4Router.sol";
+import { Actions } from "@uniswap/v4-periphery/src/libraries/Actions.sol";
+import { IPermit2 } from "@uniswap/permit2/src/interfaces/IPermit2.sol";
+import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import { StateLibrary } from "@uniswap/v4-core/src/libraries/StateLibrary.sol";
+
 import {DividendTracker} from "./DividendTracker.sol";
 
 error ZeroAddress();
@@ -167,6 +176,7 @@ contract DividendAllTokenV4 is IERC20, IUnlockCallback, DividendAllOwnable {
     event RewardProcessFailedEvent(bytes reason);
     event SwapFeeCollected(bool indexed isSell, uint256 marketingAmount, uint256 rewardAmount);
     event MainPoolKeySet(address currency0, address currency1, uint24 fee, int24 tickSpacing, address hooks);
+    event TradingEnabled(bool indexed enabled, uint256 timestamp);
 
     modifier onlyHook() {
         if (msg.sender != hook) revert Unauthorized();
@@ -401,6 +411,7 @@ contract DividendAllTokenV4 is IERC20, IUnlockCallback, DividendAllOwnable {
     function enableTrading() external onlyOwner {
         if (tradingEnabled) revert InvalidState();
         tradingEnabled = true;
+        emit TradingEnabled(true, block.timestamp);
     }
 
     /// @notice Exclude an address from receiving rewards (item #2 of your
@@ -572,7 +583,7 @@ contract DividendAllTokenV4 is IERC20, IUnlockCallback, DividendAllOwnable {
     /// without needing a fresh reward-conversion swap to trigger it.
     /// Pass 0 to use autoProcessGasLimit.
     function processDividends(uint256 gasLimit) external nonReentrant {
-        _processDividendTracker(gasLimit == 0 ? autoProcessGasLimit : gasLimit, false);
+        _processDividendTracker(gasLimit == 0 ? autoProcessGasLimit : gasLimit, true);
     }
 
     /// @dev PoolManager callback. Executes the swap, then settles what we
