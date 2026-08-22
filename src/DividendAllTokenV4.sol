@@ -415,8 +415,12 @@ contract DividendAllTokenV4 is IERC20, IUnlockCallback, DividendAllOwnable {
         dividendTracker.batchExcludeFromDividends(accounts);
     }
 
+    /// @notice Re-include a previously-excluded wallet. Automatically
+    /// resyncs its dividend-tracked balance to its real, current token
+    /// balance — see DividendTracker.includeInDividends for why this
+    /// can't just flip the flag back.
     function includeInDividends(address account) external onlyOwner {
-        dividendTracker.includeInDividends(account);
+        dividendTracker.includeInDividends(account, _balances[account]);
     }
 
     function transferOwnership(address newOwner) public override onlyOwner {

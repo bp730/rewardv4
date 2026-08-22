@@ -131,10 +131,22 @@ contract DividendTracker {
         }
     }
 
-    function includeInDividends(address account) external onlyTokenOwner {
+    /// @notice Re-include a previously-excluded account. Only the token
+    /// contract can call this (not the owner EOA directly) — inclusion
+    /// MUST resync `balanceOf` to the account's real, current token
+    /// balance, and only the token contract can supply that truthfully.
+    /// Without this resync, a mistakenly-excluded wallet that gets
+    /// "fixed" via inclusion would still show 0 tracked balance and
+    /// silently earn nothing until its next unrelated transfer.
+    function includeInDividends(address account, uint256 currentBalance) external onlyToken {
         if (!excludedFromDividends[account]) revert TrackerNotExcluded();
         excludedFromDividends[account] = false;
         emit ExcludedFromDividends(account, false);
+
+        uint256 eligibleBalance = currentBalance < minHoldingForDividend ? 0 : currentBalance;
+        if (eligibleBalance > 0) {
+            _setBalance(account, eligibleBalance);
+        }
     }
 
     function distributeDividends(uint256 amount) external onlyToken nonReentrant {
@@ -234,8 +246,15 @@ contract DividendTracker {
         return holders.length;
     }
 
+    /// @dev Returns withdrawnDividends[account] (not 0) for both the
+    /// excluded and below-minimum-holding cases. This makes
+    /// withdrawableDividendOf() = 0 in both cases rather than underflowing
+    /// and reverting — a wallet that was excluded after already claiming
+    /// some dividends would otherwise cause this view function to revert
+    /// entirely for as long as it stays excluded (0 - withdrawnDividends
+    /// underflows in Solidity 0.8+).
     function _accumulativeDividendOf(address account) internal view returns (uint256) {
-        if (excludedFromDividends[account]) return 0;
+        if (excludedFromDividends[account]) return withdrawnDividends[account];
         if (balanceOf[account] < minHoldingForDividend) return withdrawnDividends[account];
 
         int256 accumulative = int256(balanceOf[account] * magnifiedDividendPerShare)
