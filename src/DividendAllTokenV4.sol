@@ -4,31 +4,60 @@ pragma solidity ^0.8.24;
 /*
     DividendAllTokenV4 — buy/sell-only tax token for Uniswap V4.
 
-    Scope, per your spec:
-      - Tax applies ONLY on buy/sell (never on plain wallet-to-wallet transfers).
-      - Tax splits two ways: marketingWallet + holder dividends.
-      - No LP fee bucket at all.
-      - Dividends always pay out in a fixed reward token (USDG) — no same-token
-        dividend mode, so no reflection/rebase accounting needed. Balances are
-        plain ERC20 balances.
+    Fixes vs. the earlier draft:
+      1. setMinHoldingForDividend() referenced an undeclared local state
+         variable and undeclared errors — removed the dangling local var,
+         now delegates entirely to the tracker and surfaces its own error.
+      2. The reward-conversion swap (project token -> USDG) is no longer
+         attempted synchronously inside onSwapFeeCollected(). It CANNOT be:
+         onSwapFeeCollected() is called by the hook from inside the very
+         swap PoolManager is currently executing, and PoolManager.unlock()
+         does not support being re-entered while already unlocked — a
+         synchronous attempt would revert the user's trade. Instead,
+         onSwapFeeCollected() only accumulates pendingMarketingTokens /
+         pendingRewardTokens. Conversion happens via processRewardSwap(),
+         a separate top-level call (meant to be triggered by a keeper /
+         your existing viem bot, same pattern as your buyback-and-burn bot)
+         that enforces your exact rules:
+           - only fires if combined pending >= swapThresholdBps of supply
+             (default 0.25%)
+           - only fires if >= minSwapInterval since the last swap
+             (default 2 minutes)
+           - swaps at most maxSwapBps of supply per call (default 0.25%),
+             leaving any remainder pending for the next call
+      3. The `swapping` flag serves two purposes during that one internal
+         swap: (a) the hook reads it via inSwap() and skips taxing this
+         swap, and (b) _transfer's trading-not-enabled / dividend-tracker
+         update paths treat it the same way the old `inSwap` flag did.
+      4. Reward is always delivered to holders in USDG (never re-taxed),
+         and marketing is now paid in USDG too, once converted, matching
+         "collected fee tokens will be swapped for USDG, which goes to
+         marketing wallet and holders" — rather than sending marketing
+         in-kind as the project token.
+      5. PoolManager interaction is done directly (sync/settle/take via
+         unlock/unlockCallback) instead of through Universal Router, so
+         there's no dependency on Universal Router's command-encoding
+         version — only on v4-core, which is pinned by your hook already.
 
-    How tax actually gets collected (V4 constraint, see migration guide):
-      This contract does NOT deduct tax inside _transfer for swaps — it can't,
-      because swap settlement with PoolManager expects exact amounts and a
-      fee-on-transfer skim there would desync PoolManager's accounting.
-      Instead: DividendAllHook (a separate contract) skims the tax during
-      beforeSwap via BeforeSwapDelta, claims it from PoolManager, and hands it
-      to this contract via onSwapFeeCollected() — a plain (untaxed) transfer,
-      since it doesn't touch PoolManager.
-
-    NOT YET DONE / YOUR DECISIONS STILL NEEDED:
+    STILL NOT DONE / YOUR DECISIONS STILL NEEDED:
       - Fill in constructor addresses (marketingWallet, dividendToken=USDG,
-        basePoolToken, universalRouter) for Robinhood Chain.
-      - This has not been compiled against pinned v4-core/v4-periphery/
-        universal-router versions yet. Do that in Foundry before deploying.
-      - Get this audited before putting real liquidity behind it — it moves
-        pooled dividend funds and trusts a hook contract with elevated rights.
+        universalRouter no longer needed — removed) for Robinhood Chain.
+      - Call setMainPoolKey() once the V4 pool is created, and
+        excludeFromDividends()/batchExcludeFromDividends() on the tracker
+        for poolManager, hook, and any router/position-manager addresses
+        (see NOTES.md — item #2 of your spec).
+      - Not compiled or tested yet. Do that (Foundry, testnet) before
+        mainnet. Get this audited before putting real liquidity behind it.
 */
+
+import {IPoolManager} from "v4-core/src/interfaces/IPoolManager.sol";
+import {IUnlockCallback} from "v4-core/src/interfaces/callback/IUnlockCallback.sol";
+import {IHooks} from "v4-core/src/interfaces/IHooks.sol";
+import {PoolKey} from "v4-core/src/types/PoolKey.sol";
+import {Currency, CurrencyLibrary} from "v4-core/src/types/Currency.sol";
+import {BalanceDelta} from "v4-core/src/types/BalanceDelta.sol";
+import {SwapParams} from "v4-core/src/types/PoolOperation.sol";
+import {TickMath} from "v4-core/src/libraries/TickMath.sol";
 
 import {DividendTracker} from "./DividendTracker.sol";
 
@@ -39,12 +68,12 @@ error InsufficientBalance();
 error InsufficientAllowance();
 error Blacklisted();
 error TradingNotEnabled();
-error TaxRateTooHigh();
 error DecimalsOverflow();
 error ZeroSupply();
 error InvalidState();
-error RewardSwapFailed(bytes reason);
-error RewardDistributionFailed(bytes reason);
+error AlreadySwapping();
+error ReentrantCall();
+error SwapNotReady();
 error RewardProcessFailed(bytes reason);
 
 interface IERC20 {
@@ -57,12 +86,6 @@ interface IERC20 {
 
     event Transfer(address indexed from, address indexed to, uint256 value);
     event Approval(address indexed owner, address indexed spender, uint256 value);
-}
-
-/// @dev Minimal Universal Router interface — confirm against the exact
-/// deployed version (2.1.1 on Robinhood Chain) before relying on this.
-interface IUniversalRouter {
-    function execute(bytes calldata commands, bytes[] calldata inputs, uint256 deadline) external payable;
 }
 
 abstract contract DividendAllOwnable {
@@ -99,7 +122,9 @@ abstract contract DividendAllOwnable {
     }
 }
 
-contract DividendAllTokenV4 is IERC20, DividendAllOwnable {
+contract DividendAllTokenV4 is IERC20, IUnlockCallback, DividendAllOwnable {
+    using CurrencyLibrary for Currency;
+
     mapping(address => uint256) private _balances;
     mapping(address => mapping(address => uint256)) private _allowances;
 
@@ -107,48 +132,60 @@ contract DividendAllTokenV4 is IERC20, DividendAllOwnable {
     string private _symbol;
     uint8 private _decimals;
     uint256 private _tTotal;
+    uint256 public immutable initialSupply; // snapshot at mint, never changed by burn()
 
     address public marketingWallet;
     address public dividendToken;      // fixed reward token, e.g. USDG
-    address public basePoolToken;      // the other side of your main pool
-    address public universalRouter;    // Universal Router on Robinhood Chain
-    address public hook;               // DividendAllHook — the only caller of onSwapFeeCollected
+    address public hook;               // DividendAllHook — only caller of onSwapFeeCollected
+    IPoolManager public poolManager;
     DividendTracker public dividendTracker;
 
-    // Buy/sell tax rates, in bps of the swap amount. No transfer tax exists.
-    uint256 public buyMarketingFee;
-    uint256 public buyRewardFee;
-    uint256 public sellMarketingFee;
-    uint256 public sellRewardFee;
+    // The token/USDG pool used for reward-conversion swaps.
+    PoolKey public mainPoolKey;
+    bool public mainPoolKeySet;
 
     mapping(address => bool) public blacklist;
     bool public blacklistEnabled;
-
     bool public tradingEnabled;
 
-    uint256 public pendingRewards;              // token units awaiting swap -> USDG
-    uint256 public rewardTriggerThreshold;
-    uint256 public autoProcessGasLimit;
-    bool private inSwap;
+    // ── Reward-conversion swap bookkeeping ───────────────────────────────
+    uint256 public pendingMarketingTokens;  // project-token units awaiting swap -> USDG
+    uint256 public pendingRewardTokens;     // project-token units awaiting swap -> USDG
+    uint256 public swapThresholdBps = 25;   // 0.25% of totalSupply must be pending to trigger a swap
+    uint256 public maxSwapBps = 25;         // 0.25% of totalSupply max swapped per call
+    uint256 public minSwapInterval = 2 minutes;
+    uint256 public lastSwapTimestamp;
+    bool public swapping;                   // true only during processRewardSwap()'s external call
+
+    uint256 public autoProcessGasLimit;     // used by processRewardSwap()'s own payout pass
+    uint256 public swapProcessGasLimit;     // used by onSwapFeeCollected's opportunistic payout pass
 
     address public constant DEAD = 0x000000000000000000000000000000000000dEaD;
     uint256 private constant BPS_DENOMINATOR = 10000;
-    uint256 public constant MAX_TAX_BPS = 2500; // 25% per-side sanity cap
-    uint256 public constant DEFAULT_SWAP_SLIPPAGE_BPS = 500;
 
-    event RewardSwapAndDistribute(uint256 tokenAmount, uint256 rewardAmount);
-    event RewardSwapFailedEvent(uint256 tokenAmount, bytes reason);
+    event RewardSwapAndDistribute(uint256 tokenAmountIn, uint256 usdgReceived, uint256 marketingUsdg, uint256 rewardUsdg);
     event RewardProcessFailedEvent(bytes reason);
     event SwapFeeCollected(bool indexed isSell, uint256 marketingAmount, uint256 rewardAmount);
+    event MainPoolKeySet(address currency0, address currency1, uint24 fee, int24 tickSpacing, address hooks);
 
     modifier onlyHook() {
         if (msg.sender != hook) revert Unauthorized();
         _;
     }
 
-    modifier onlyTracker() {
-        if (msg.sender != address(dividendTracker)) revert Unauthorized();
+    // Defense-in-depth reentrancy guard, separate from `swapping` (which
+    // has its own distinct meaning: bypass hook tax + trading-enabled
+    // check). Applied to any function that ends up calling out to the
+    // reward token (USDG) — assumed to be a standard ERC20 with no
+    // transfer hooks, but this guard means that assumption isn't
+    // load-bearing for fund safety.
+    uint256 private _reentrancyStatus = 1;
+
+    modifier nonReentrant() {
+        if (_reentrancyStatus == 2) revert ReentrantCall();
+        _reentrancyStatus = 2;
         _;
+        _reentrancyStatus = 1;
     }
 
     struct CreateParams {
@@ -159,15 +196,10 @@ contract DividendAllTokenV4 is IERC20, DividendAllOwnable {
         address receiveAddress;
         address marketingWallet;
         address dividendToken;     // USDG
-        address basePoolToken;
-        address universalRouter;
-        uint256 buyMarketingFee;
-        uint256 buyRewardFee;
-        uint256 sellMarketingFee;
-        uint256 sellRewardFee;
+        address poolManager;
         uint256 minHoldingForDividend;
-        uint256 rewardTriggerThreshold;
         uint256 autoProcessGasLimit;
+        uint256 swapProcessGasLimit;
     }
 
     constructor(CreateParams memory params) {
@@ -177,39 +209,30 @@ contract DividendAllTokenV4 is IERC20, DividendAllOwnable {
         if (params.marketingWallet == address(0)) revert ZeroAddress();
         if (params.dividendToken == address(0)) revert ZeroAddress();
         if (params.dividendToken == address(this)) revert InvalidState();
-        if (params.basePoolToken == address(0)) revert ZeroAddress();
-        if (params.universalRouter == address(0)) revert ZeroAddress();
+        if (params.poolManager == address(0)) revert ZeroAddress();
         if (params.minHoldingForDividend == 0) revert InvalidState();
-        if (params.rewardTriggerThreshold == 0) revert InvalidState();
         if (params.autoProcessGasLimit == 0) revert InvalidState();
-
-        _validateTaxRates(params.buyMarketingFee, params.buyRewardFee);
-        _validateTaxRates(params.sellMarketingFee, params.sellRewardFee);
+        if (params.swapProcessGasLimit == 0) revert InvalidState();
 
         _name = params.name;
         _symbol = params.symbol;
         _decimals = params.decimals;
         _tTotal = params.totalSupply * 10 ** params.decimals;
+        initialSupply = _tTotal;
 
         marketingWallet = params.marketingWallet;
         dividendToken = params.dividendToken;
-        basePoolToken = params.basePoolToken;
-        universalRouter = params.universalRouter;
+        poolManager = IPoolManager(params.poolManager);
 
-        buyMarketingFee = params.buyMarketingFee;
-        buyRewardFee = params.buyRewardFee;
-        sellMarketingFee = params.sellMarketingFee;
-        sellRewardFee = params.sellRewardFee;
-
-        rewardTriggerThreshold = params.rewardTriggerThreshold;
         autoProcessGasLimit = params.autoProcessGasLimit;
+        swapProcessGasLimit = params.swapProcessGasLimit;
 
         dividendTracker = new DividendTracker(
             address(this),
             params.receiveAddress,
             params.dividendToken,
-            address(0), // fill with PoolManager address after you know it, via excludeFromDividends()
-            address(0), // fill with hook address after setHook()
+            params.poolManager, // PoolManager holds all pooled liquidity in V4 — exclude by default
+            address(0),          // fill with hook address after setHook()
             params.minHoldingForDividend
         );
 
@@ -225,7 +248,7 @@ contract DividendAllTokenV4 is IERC20, DividendAllOwnable {
     function name() public view returns (string memory) { return _name; }
     function symbol() public view returns (string memory) { return _symbol; }
     function decimals() public view returns (uint8) { return _decimals; }
-    function totalSupply() public view override returns (uint256) { return _tTotal; }
+    function totalSupply() public view override returns (uint256) { return _tTotal - _balances[DEAD]; }
     function balanceOf(address account) public view override returns (uint256) { return _balances[account]; }
 
     function transfer(address to, uint256 amount) public override returns (bool) {
@@ -255,20 +278,42 @@ contract DividendAllTokenV4 is IERC20, DividendAllOwnable {
         emit Approval(owner_, spender, amount);
     }
 
-    /// @dev No tax logic here at all — buy/sell tax is taken by the hook
-    /// before tokens ever reach a plain transfer. This function only moves
-    /// balances and keeps the dividend tracker's view of holders current.
+    /// @notice Permanently removes `amount` from the caller's balance and
+    /// from total supply. Unlike sending to DEAD (still counted by
+    /// totalSupply() only via the subtraction above), this actually
+    /// shrinks `_tTotal` — the "real" burn. Both paths end up reflected
+    /// in totalSupply() either way.
+    ///
+    /// Always syncs the dividend tracker, unlike the internal settlement
+    /// transfer in _transfer() — that skip is safe there because both
+    /// parties are known, already-dividend-excluded addresses. burn() is
+    /// called by arbitrary holders, so there's no equivalent guarantee;
+    /// skipping the sync here would leave a holder's tracked balance stale.
+    function burn(uint256 amount) external {
+        address account = msg.sender;
+        if (_balances[account] < amount) revert InsufficientBalance();
+        unchecked { _balances[account] -= amount; }
+        _tTotal -= amount;
+        emit Transfer(account, address(0), amount);
+        dividendTracker.setBalance(account, _balances[account]);
+    }
+
+    /// @dev No tax logic here — buy/sell tax is taken by the hook before
+    /// tokens ever reach a plain transfer. This just moves balances and
+    /// keeps the dividend tracker's view of holders current. `swapping`
+    /// bypasses the trading-not-enabled check for the one internal
+    /// transfer this contract makes to PoolManager during a reward-swap.
     function _transfer(address from, address to, uint256 amount) internal {
         if (from == address(0) || to == address(0)) revert ZeroAddress();
         if (_balances[from] < amount) revert InsufficientBalance();
         if (blacklistEnabled && (blacklist[from] || blacklist[to])) revert Blacklisted();
-        if (!tradingEnabled && from != owner() && to != owner() && !inSwap) revert TradingNotEnabled();
+        if (!tradingEnabled && from != owner() && to != owner() && !swapping) revert TradingNotEnabled();
 
         unchecked { _balances[from] -= amount; }
         _balances[to] += amount;
         emit Transfer(from, to, amount);
 
-        if (!inSwap) {
+        if (!swapping) {
             dividendTracker.setBalance(from, _balances[from]);
             dividendTracker.setBalance(to, _balances[to]);
         }
@@ -281,43 +326,67 @@ contract DividendAllTokenV4 is IERC20, DividendAllOwnable {
         hook = newHook;
     }
 
+    /// @notice Set the token/USDG pool used for reward-conversion swaps.
+    /// currency0 must be < currency1 per V4 ordering rules; pass exactly
+    /// what you used to initialize the pool.
+    function setMainPoolKey(
+        address currency0,
+        address currency1,
+        uint24 fee,
+        int24 tickSpacing,
+        address hooksAddr
+    ) external onlyOwner {
+        if (currency0 == address(0) || currency1 == address(0)) revert ZeroAddress();
+        bool involvesToken = currency0 == address(this) || currency1 == address(this);
+        bool involvesUsdg = currency0 == dividendToken || currency1 == dividendToken;
+        if (!involvesToken || !involvesUsdg) revert InvalidState();
+
+        mainPoolKey = PoolKey({
+            currency0: Currency.wrap(currency0),
+            currency1: Currency.wrap(currency1),
+            fee: fee,
+            tickSpacing: tickSpacing,
+            hooks: IHooks(hooksAddr)
+        });
+        mainPoolKeySet = true;
+        emit MainPoolKeySet(currency0, currency1, fee, tickSpacing, hooksAddr);
+    }
+
     function setMarketingWallet(address addr) external onlyOwner {
         if (addr == address(0)) revert ZeroAddress();
         marketingWallet = addr;
     }
 
-    function setTaxRates(
-        uint256 newBuyMarketingFee,
-        uint256 newBuyRewardFee,
-        uint256 newSellMarketingFee,
-        uint256 newSellRewardFee
-    ) external onlyOwner {
-        _validateTaxRates(newBuyMarketingFee, newBuyRewardFee);
-        _validateTaxRates(newSellMarketingFee, newSellRewardFee);
-        buyMarketingFee = newBuyMarketingFee;
-        buyRewardFee = newBuyRewardFee;
-        sellMarketingFee = newSellMarketingFee;
-        sellRewardFee = newSellRewardFee;
-    }
-
-    function _validateTaxRates(uint256 marketingFee, uint256 rewardFee) internal pure {
-        if (marketingFee > MAX_TAX_BPS || rewardFee > MAX_TAX_BPS) revert TaxRateTooHigh();
-    }
-
+    /// @dev Fixed: delegates entirely to the tracker instead of touching an
+    /// undeclared local variable (bug in the earlier draft).
     function setMinHoldingForDividend(uint256 amount) external onlyOwner {
-        if (amount == 0) revert MinHoldingMustBePositive();
-        try dividendTracker.setMinHoldingForDividend(amount) {} catch { revert SetMinHoldingFailed(); }
-        minHoldingForDividend = amount;
+        dividendTracker.setMinHoldingForDividend(amount);
     }
 
-    function setRewardTriggerThreshold(uint256 amount) external onlyOwner {
-        if (amount == 0) revert InvalidState();
-        rewardTriggerThreshold = amount;
+    /// @notice Tune the reward-conversion swap rules (defaults match your
+    /// spec: 0.25% threshold, 0.25% max per swap, 2 minute cooldown).
+    function setSwapParams(uint256 newSwapThresholdBps, uint256 newMaxSwapBps, uint256 newMinSwapInterval) external onlyOwner {
+        if (newSwapThresholdBps == 0 || newSwapThresholdBps > 1000) revert InvalidState(); // sanity: <=10%
+        if (newMaxSwapBps == 0 || newMaxSwapBps > 1000) revert InvalidState();
+        swapThresholdBps = newSwapThresholdBps;
+        maxSwapBps = newMaxSwapBps;
+        minSwapInterval = newMinSwapInterval;
     }
 
     function setAutoProcessGasLimit(uint256 gasLimit) external onlyOwner {
         if (gasLimit == 0) revert InvalidState();
         autoProcessGasLimit = gasLimit;
+    }
+
+    /// @notice Gas budget spent on holder payouts during EVERY taxed
+    /// buy/sell (via onSwapFeeCollected). Keep this modest and fixed —
+    /// it's added to every trader's tx cost, so a large value makes
+    /// trading noticeably and unpredictably more expensive as the holder
+    /// list grows. A few hundred thousand gas is a reasonable start;
+    /// tune based on your actual holder count and target gas price.
+    function setSwapProcessGasLimit(uint256 gasLimit) external onlyOwner {
+        if (gasLimit == 0) revert InvalidState();
+        swapProcessGasLimit = gasLimit;
     }
 
     function setBlacklistEnabled(bool enabled) external onlyOwner {
@@ -334,8 +403,16 @@ contract DividendAllTokenV4 is IERC20, DividendAllOwnable {
         tradingEnabled = true;
     }
 
+    /// @notice Exclude an address from receiving rewards (item #2 of your
+    /// spec) — e.g. a CEX wallet, a secondary LP, anything that shouldn't
+    /// accrue dividends. PoolManager and the hook are already excluded by
+    /// the constructor / setHook flow below.
     function excludeFromDividends(address account) external onlyOwner {
         dividendTracker.excludeFromDividends(account);
+    }
+
+    function batchExcludeFromDividends(address[] calldata accounts) external onlyOwner {
+        dividendTracker.batchExcludeFromDividends(accounts);
     }
 
     function includeInDividends(address account) external onlyOwner {
@@ -348,41 +425,41 @@ contract DividendAllTokenV4 is IERC20, DividendAllOwnable {
         dividendTracker.setTokenOwner(newOwner);
     }
 
-    // ── Hook callback: this is where buy/sell tax actually lands ────────
+    // ── Hook callback: buy/sell tax lands here, in-kind (project token) ──
 
     /// @notice Called by the trusted hook after it has skimmed tax from a
-    /// swap and approved this contract to pull it. Splits into marketing
-    /// (sent immediately) and reward (accumulated, later swapped to USDG
-    /// and distributed to holders). No tax is re-applied here.
-    function onSwapFeeCollected(bool isSell, uint256 marketingAmount, uint256 rewardAmount) external onlyHook {
+    /// swap and approved this contract to pull it. Accumulates pending
+    /// token-denominated fees (the swap-to-USDG step still needs a keeper,
+    /// see processRewardSwap()), and opportunistically pays out any
+    /// ALREADY-CREDITED USDG dividends using this trader's own gas.
+    ///
+    /// This second part is safe to do here — unlike the conversion swap,
+    /// process() never touches PoolManager, it only does plain USDG
+    /// transfer() calls to holders, so it isn't nested inside anyone's
+    /// unlock() in a way that matters. Spreading payout gas across organic
+    /// trades (instead of one lump sum the keeper pays every cycle) is the
+    /// same pattern classic auto-reflection tokens use.
+    function onSwapFeeCollected(bool isSell, uint256 marketingAmount, uint256 rewardAmount) external onlyHook nonReentrant {
         uint256 total = marketingAmount + rewardAmount;
-        if (total == 0) return;
+        if (total > 0) {
+            uint256 pulled = _pullFromHook(total);
+            if (pulled < total) {
+                marketingAmount = pulled * marketingAmount / total;
+                rewardAmount = pulled - marketingAmount;
+            }
 
-        uint256 pulled = _pullFromHook(total);
-        if (pulled < total) {
-            // Hook sent less than promised (shouldn't happen if hook is correct) — scale down.
-            marketingAmount = pulled * marketingAmount / total;
-            rewardAmount = pulled - marketingAmount;
+            pendingMarketingTokens += marketingAmount;
+            pendingRewardTokens += rewardAmount;
+
+            emit SwapFeeCollected(isSell, marketingAmount, rewardAmount);
         }
 
-        if (marketingAmount > 0) {
-            _balances[address(this)] -= marketingAmount;
-            _balances[marketingWallet] += marketingAmount;
-            emit Transfer(address(this), marketingWallet, marketingAmount);
-        }
-        if (rewardAmount > 0) {
-            pendingRewards += rewardAmount;
-        }
-
-        emit SwapFeeCollected(isSell, marketingAmount, rewardAmount);
-
-        if (pendingRewards >= rewardTriggerThreshold) {
-            _swapAndDistribute(false);
-            _processDividendTracker(autoProcessGasLimit, false);
-        }
+        // Bounded, fixed gas budget so this trader's tx cost stays
+        // predictable regardless of holder count. If there's nothing due,
+        // process() just iterates a bit and returns — cheap either way.
+        _processDividendTracker(swapProcessGasLimit, false);
     }
 
-    /// @dev Pulls tokens the hook must have approve()'d this contract for.
     function _pullFromHook(uint256 amount) internal returns (uint256) {
         uint256 hookBal = _balances[hook];
         if (hookBal < amount) amount = hookBal;
@@ -398,71 +475,131 @@ contract DividendAllTokenV4 is IERC20, DividendAllOwnable {
         return amount;
     }
 
-    // ── Reward swap + distribution ──────────────────────────────────────
+    // ── Reward-conversion swap (keeper-triggered, own transaction) ──────
 
-    function processDividend(uint256 gasLimit) external onlyOwner {
-        uint256 processGas = gasLimit == 0 ? autoProcessGasLimit : gasLimit;
-        if (processGas == 0) revert InvalidState();
-        _swapAndDistribute(true);
-        _processDividendTracker(processGas, true);
+    /// @notice View helper for your keeper bot — mirrors the checks it
+    /// already does before your buyback bot fires (pre-cycle balance
+    /// check, sanity bound). Call this before calling processRewardSwap()
+    /// to avoid wasted gas on a call that will just revert.
+    function canSwap() external view returns (bool ready, uint256 amountIn) {
+        if (swapping || !mainPoolKeySet) return (false, 0);
+        uint256 combinedPending = pendingMarketingTokens + pendingRewardTokens;
+        uint256 threshold = (initialSupply * swapThresholdBps) / BPS_DENOMINATOR;
+        if (combinedPending < threshold) return (false, 0);
+        if (block.timestamp < lastSwapTimestamp + minSwapInterval) return (false, 0);
+
+        uint256 cap = (initialSupply * maxSwapBps) / BPS_DENOMINATOR;
+        amountIn = combinedPending > cap ? cap : combinedPending;
+        ready = amountIn > 0;
     }
 
-    /// @dev Swaps accumulated `token` -> `dividendToken` (USDG) via Universal
-    /// Router, then hands the proceeds to the tracker for distribution.
-    ///
-    /// PLACEHOLDER: the actual Universal Router V4_SWAP command encoding
-    /// (Commands.V4_SWAP + Actions.SWAP_EXACT_IN_SINGLE / SETTLE_ALL / TAKE_ALL)
-    /// needs to be filled in against the pinned Universal Router version —
-    /// see the migration guide, section "reward swap". Do not deploy with
-    /// this left unimplemented.
-    function _swapAndDistribute(bool forceSwap) internal {
-        uint256 amountToSwap = pendingRewards;
-        if (amountToSwap == 0) return;
-        if (!forceSwap && amountToSwap < rewardTriggerThreshold) return;
-        if (dividendTracker.totalSupply() == 0) return;
+    /// @notice Converts up to `maxSwapBps` of pending project-token fees
+    /// into USDG through the main pool, then pays marketing + holders in
+    /// USDG. Permissionless by design — meant to be called by a keeper
+    /// (e.g. your existing buyback bot) on a timer, same as your other
+    /// automation. Reverts (cheaply) if the rate-limit rules aren't met
+    /// yet, rather than silently no-op'ing, so a keeper gets a clear
+    /// signal to try again later.
+    function processRewardSwap() external nonReentrant {
+        if (swapping) revert AlreadySwapping();
+        if (!mainPoolKeySet) revert InvalidState();
 
-        uint256 contractBalance = _balances[address(this)];
-        if (amountToSwap > contractBalance) amountToSwap = contractBalance;
-        if (amountToSwap == 0) return;
+        uint256 combinedPending = pendingMarketingTokens + pendingRewardTokens;
+        uint256 threshold = (initialSupply * swapThresholdBps) / BPS_DENOMINATOR;
+        if (combinedPending < threshold) revert SwapNotReady();
+        if (block.timestamp < lastSwapTimestamp + minSwapInterval) revert SwapNotReady();
 
-        if (_allowances[address(this)][universalRouter] < amountToSwap) {
-            _approve(address(this), universalRouter, type(uint256).max);
+        uint256 cap = (initialSupply * maxSwapBps) / BPS_DENOMINATOR;
+        uint256 amountIn = combinedPending > cap ? cap : combinedPending;
+        if (amountIn == 0) revert SwapNotReady();
+
+        uint256 marketingShare = (amountIn * pendingMarketingTokens) / combinedPending;
+        uint256 rewardShare = amountIn - marketingShare;
+
+        // Flip the flag BEFORE any external call: the hook reads this via
+        // inSwap() to skip taxing this specific swap, and _transfer uses it
+        // to allow the internal PoolManager settlement transfer through.
+        swapping = true;
+        lastSwapTimestamp = block.timestamp;
+
+        bool tokenIsCurrency0 = Currency.unwrap(mainPoolKey.currency0) == address(this);
+
+        SwapParams memory params = SwapParams({
+            zeroForOne: tokenIsCurrency0,
+            amountSpecified: -int256(amountIn), // exact input
+            sqrtPriceLimitX96: tokenIsCurrency0 ? TickMath.MIN_SQRT_PRICE + 1 : TickMath.MAX_SQRT_PRICE - 1
+        });
+
+        bytes memory result = poolManager.unlock(abi.encode(mainPoolKey, params));
+        BalanceDelta delta = abi.decode(result, (BalanceDelta));
+
+        int128 usdgDelta = tokenIsCurrency0 ? delta.amount1() : delta.amount0();
+        uint256 usdgReceived = usdgDelta > 0 ? uint256(uint128(usdgDelta)) : 0;
+
+        pendingMarketingTokens -= marketingShare;
+        pendingRewardTokens -= rewardShare;
+
+        uint256 marketingUsdg;
+        uint256 rewardUsdg;
+        if (usdgReceived > 0) {
+            marketingUsdg = (usdgReceived * marketingShare) / amountIn;
+            rewardUsdg = usdgReceived - marketingUsdg;
+
+            if (marketingUsdg > 0) {
+                IERC20(dividendToken).transfer(marketingWallet, marketingUsdg);
+            }
+            if (rewardUsdg > 0) {
+                IERC20(dividendToken).transfer(address(dividendTracker), rewardUsdg);
+                try dividendTracker.distributeDividends(rewardUsdg) {
+                } catch (bytes memory reason) {
+                    emit RewardProcessFailedEvent(reason);
+                }
+            }
         }
 
-        uint256 rewardBefore = IERC20(dividendToken).balanceOf(address(dividendTracker));
+        swapping = false;
+        emit RewardSwapAndDistribute(amountIn, usdgReceived, marketingUsdg, rewardUsdg);
+    }
 
-        inSwap = true;
-        // TODO: encode and call IUniversalRouter(universalRouter).execute(...)
-        // to swap `amountToSwap` of `address(this)` -> `dividendToken`,
-        // sending output directly to address(dividendTracker).
-        // Wrap in try/catch exactly like the swap call below once implemented:
-        //
-        // try IUniversalRouter(universalRouter).execute(commands, inputs, block.timestamp) {
-        //     inSwap = false;
-        // } catch (bytes memory reason) {
-        //     inSwap = false;
-        //     if (forceSwap) revert RewardSwapFailed(reason);
-        //     emit RewardSwapFailedEvent(amountToSwap, reason);
-        //     return;
-        // }
-        inSwap = false;
-        // Remove the next line once the real swap call above is wired in —
-        // it exists only so this file's control flow reads correctly as a skeleton.
-        return;
+    /// @notice Force a dividend payout pass on demand, independent of
+    /// processRewardSwap() and independent of ordinary trading activity.
+    /// Useful for a keeper to catch up a backlog (e.g. after a period of
+    /// low volume left credited-but-unpaid dividends sitting for a while),
+    /// without needing a fresh reward-conversion swap to trigger it.
+    /// Pass 0 to use autoProcessGasLimit.
+    function processDividends(uint256 gasLimit) external nonReentrant {
+        _processDividendTracker(gasLimit == 0 ? autoProcessGasLimit : gasLimit, false);
+    }
 
-        // pendingRewards -= amountToSwap; // uncomment once swap call above is live
+    /// @dev PoolManager callback. Executes the swap, then settles what we
+    /// owe and takes what we're owed on both legs (sync/transfer/settle
+    /// for the currency we pay in, take() for the currency we receive).
+    function unlockCallback(bytes calldata rawData) external override returns (bytes memory) {
+        if (msg.sender != address(poolManager)) revert Unauthorized();
 
-        // uint256 rewardAfter = IERC20(dividendToken).balanceOf(address(dividendTracker));
-        // uint256 rewardReceived = rewardAfter > rewardBefore ? rewardAfter - rewardBefore : 0;
-        // if (rewardReceived == 0) return;
+        (PoolKey memory key, SwapParams memory params) = abi.decode(rawData, (PoolKey, SwapParams));
+        BalanceDelta delta = poolManager.swap(key, params, bytes(""));
 
-        // try dividendTracker.distributeDividends(rewardReceived) {
-        // } catch (bytes memory reason) {
-        //     if (forceSwap) revert RewardDistributionFailed(reason);
-        //     emit RewardProcessFailedEvent(reason);
-        //     return;
-        // }
-        // emit RewardSwapAndDistribute(amountToSwap, rewardReceived);
+        _settleDelta(key.currency0, delta.amount0());
+        _settleDelta(key.currency1, delta.amount1());
+
+        return abi.encode(delta);
+    }
+
+    function _settleDelta(Currency currency, int128 amount) internal {
+        if (amount < 0) {
+            uint256 owed = uint256(uint128(-amount));
+            poolManager.sync(currency);
+            IERC20(Currency.unwrap(currency)).transfer(address(poolManager), owed);
+            poolManager.settle();
+        } else if (amount > 0) {
+            poolManager.take(currency, address(this), uint256(uint128(amount)));
+        }
+    }
+
+    /// @notice Read by the hook to decide whether to tax the current swap.
+    function inSwap() external view returns (bool) {
+        return swapping;
     }
 
     function _processDividendTracker(uint256 gasLimit, bool forceProcess) internal {
@@ -482,5 +619,9 @@ contract DividendAllTokenV4 is IERC20, DividendAllOwnable {
 
     function getTotalDividendsDistributed() external view returns (uint256) {
         return dividendTracker.totalDividendsDistributed();
+    }
+
+    function pendingRewardSwapTotal() external view returns (uint256) {
+        return pendingMarketingTokens + pendingRewardTokens;
     }
 }

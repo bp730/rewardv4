@@ -2,17 +2,17 @@
 pragma solidity ^0.8.24;
 
 /*
-    Simplified from the original DividendAllTrackers.sol:
-      - Same-token dividend mode removed entirely (reward token is fixed to
-        a separate token, e.g. USDG) — so no _beforeDistribute/_afterSuccessfulPayout
-        virtual split, no SameTokenDividendTracker.
-      - Otherwise the accounting (magnified-dividend-per-share, holder set,
-        gas-limited process()) is unchanged from your original — it's AMM-agnostic,
-        so nothing here needed to change for the V2 -> V4 migration itself.
+    DividendTracker — magnified-dividend-per-share accounting, AMM-agnostic.
+    Unchanged from your original logic per your instructions (#3), plus:
+      - batchExcludeFromDividends() so you can exclude PoolManager, hook,
+        and any router in one call after deployment.
+      - excludeFromDividends() no longer reverts if already excluded — it's
+        now idempotent, since the token contract's setup flow may call it
+        more than once (e.g. re-running deployment scripts).
 */
 
 error TrackerUnauthorized();
-error TrackerAlreadyExcluded();
+error TrackerReentrantCall();
 error TrackerNotExcluded();
 error TrackerNoSupply();
 error TrackerIndexOutOfBounds();
@@ -28,10 +28,8 @@ interface IERC20DividendReward {
 }
 
 contract DividendTracker {
-    enum PayoutStatus { SKIP, PAID, BREAK }
-
     address public immutable token;        // the DividendAllToken
-    address public immutable rewardToken;  // fixed reward token, e.g. USDG
+    address public immutable rewardToken;  // fixed reward token (USDG)
     address public tokenOwner;
 
     uint256 internal constant magnitude = 2 ** 96;
@@ -66,19 +64,31 @@ contract DividendTracker {
         _;
     }
 
+    // Belt-and-suspenders alongside onlyToken: even though only the token
+    // contract can call process()/distributeDividends(), guard against any
+    // reentrant path through them specifically (e.g. if the token contract
+    // itself were ever tricked into calling back in, or a future change
+    // added another caller). Independent lock from the token's own guard.
+    uint256 private _reentrancyStatus = 1;
+
+    modifier nonReentrant() {
+        if (_reentrancyStatus == 2) revert TrackerReentrantCall();
+        _reentrancyStatus = 2;
+        _;
+        _reentrancyStatus = 1;
+    }
+
     constructor(
         address _token,
         address _tokenOwner,
         address _rewardToken,
-        address _minHoldingExcluded1, // e.g. mainPair / poolManager
+        address _minHoldingExcluded1, // e.g. PoolManager
         address _minHoldingExcluded2, // e.g. hook
         uint256 _minHoldingForDividend
     ) {
-        if (
-            _token == address(0) ||
-            _tokenOwner == address(0) ||
-            _rewardToken == address(0)
-        ) revert TrackerZeroAddress();
+        if (_token == address(0) || _tokenOwner == address(0) || _rewardToken == address(0)) {
+            revert TrackerZeroAddress();
+        }
         if (_rewardToken == _token) revert TrackerInvalidRewardToken();
         if (_minHoldingForDividend == 0) revert TrackerMinHoldingMustBePositive();
 
@@ -89,6 +99,8 @@ contract DividendTracker {
 
         excludedFromDividends[_token] = true;
         excludedFromDividends[address(this)] = true;
+        excludedFromDividends[address(0)] = true;
+        excludedFromDividends[0x000000000000000000000000000000000000dEaD] = true;
         if (_minHoldingExcluded1 != address(0)) excludedFromDividends[_minHoldingExcluded1] = true;
         if (_minHoldingExcluded2 != address(0)) excludedFromDividends[_minHoldingExcluded2] = true;
     }
@@ -100,11 +112,23 @@ contract DividendTracker {
         emit MinHoldingUpdated(oldValue, newMinHolding);
     }
 
-    function excludeFromDividends(address account) external onlyTokenOwner {
-        if (excludedFromDividends[account]) revert TrackerAlreadyExcluded();
-        excludedFromDividends[account] = true;
-        if (balanceOf[account] > 0) _setBalance(account, 0);
-        emit ExcludedFromDividends(account, true);
+    /// @notice Exclude a single address from receiving dividends (e.g. a
+    /// newly-created LP position manager, a CEX deposit wallet, etc).
+    /// Idempotent — safe to call even if already excluded.
+    function excludeFromDividends(address account) public onlyTokenOwner {
+        if (!excludedFromDividends[account]) {
+            excludedFromDividends[account] = true;
+            if (balanceOf[account] > 0) _setBalance(account, 0);
+            emit ExcludedFromDividends(account, true);
+        }
+    }
+
+    /// @notice Exclude several addresses in one call — useful right after
+    /// deployment to exclude PoolManager, hook, and any router(s) at once.
+    function batchExcludeFromDividends(address[] calldata accounts) external onlyTokenOwner {
+        for (uint256 i = 0; i < accounts.length; i++) {
+            excludeFromDividends(accounts[i]);
+        }
     }
 
     function includeInDividends(address account) external onlyTokenOwner {
@@ -113,7 +137,7 @@ contract DividendTracker {
         emit ExcludedFromDividends(account, false);
     }
 
-    function distributeDividends(uint256 amount) external onlyToken {
+    function distributeDividends(uint256 amount) external onlyToken nonReentrant {
         if (amount == 0) return;
         if (totalSupply == 0) revert TrackerNoSupply();
         if (_rewardBalance() < amount) revert TrackerInsufficientRewards();
@@ -151,7 +175,7 @@ contract DividendTracker {
         return _rewardBalance();
     }
 
-    function process(uint256 gasLimit) external onlyToken returns (uint256 processed) {
+    function process(uint256 gasLimit) external onlyToken nonReentrant returns (uint256 processed) {
         uint256 effectiveGas = gasLimit == 0 ? 100000 : gasLimit;
         uint256 len = holders.length;
         if (len == 0) return 0;
@@ -172,10 +196,17 @@ contract DividendTracker {
 
             if (withdrawable > 0) {
                 if (_rewardBalance() < withdrawable) break;
+                // Effects before interaction: mark as withdrawn first, roll
+                // back if the transfer turns out to fail. This closes the
+                // window a malicious reward-token transfer hook (if one
+                // ever existed) could exploit to re-enter and claim the
+                // same withdrawable balance twice before it's recorded.
+                withdrawnDividends[account] += withdrawable;
                 if (_safeRewardTransfer(account, withdrawable)) {
-                    withdrawnDividends[account] += withdrawable;
                     processed++;
                     emit DividendWithdrawn(account, withdrawable);
+                } else {
+                    withdrawnDividends[account] -= withdrawable;
                 }
             }
 

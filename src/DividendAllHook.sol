@@ -2,26 +2,35 @@
 pragma solidity ^0.8.24;
 
 /*
-    DividendAllHook — buy/sell-only tax, split into marketing + reward.
+    DividendAllHook — buy/sell-only tax on the project token, split into
+    marketing + reward, delivered to the token contract in-kind (project
+    token), which later converts it to USDG on its own schedule.
 
-    Simplified vs. the earlier draft:
-      - No beforeAddLiquidity/beforeRemoveLiquidity logic needed (no LP tax
-        bucket exists anymore) — those permission bits are now false.
-      - Skims total tax (marketing + reward bps) and reports the SPLIT
-        amounts to the token so it doesn't have to re-derive the split.
-      - Handles BOTH directions: sell tax taken in beforeSwap (token is the
-        input, amount is known up front), buy tax taken in afterSwap (token
-        is the output, amount is only known after the swap executes).
+    Fix vs. the earlier draft (see NOTES.md for the full explanation):
+      - Added a check against `token.inSwap()` at the top of both
+        _beforeSwap and _afterSwap. When the token contract is running its
+        own reward-conversion swap (processRewardSwap()), it flips this
+        flag on before calling PoolManager and off after. The hook sees the
+        flag set and skips taxation entirely for that specific swap.
+        Without this, the conversion swap would (a) get taxed by itself,
+        leaking part of every conversion back into "pending", and more
+        importantly (b) if you ever tried to trigger the conversion
+        *synchronously* from within this hook's own callback, PoolManager's
+        unlock() would revert on the nested call — V4 does not support
+        reentrant unlock(). That's exactly why the conversion swap must be
+        triggered as its own separate top-level transaction (see
+        DividendAllTokenV4.processRewardSwap()), never called from here.
 
     STILL A SKELETON:
       - Imports assume v4-core / v4-periphery are installed via forge; pin
         exact versions matching what's deployed on Robinhood Chain and fix
         import paths accordingly.
       - Only handles exact-input swaps cleanly. Exact-output needs separate
-        handling if you want to support it — see the TODOs below.
-      - Hook address must be mined via HookMiner for CREATE2 deployment so its
-        address encodes the permission flags returned by getHookPermissions().
+        handling if you want to support it.
+      - Hook address must be mined via HookMiner for CREATE2 deployment so
+        its address encodes the permission flags from getHookPermissions().
       - Not compiled or tested yet. Do that (Foundry, testnet) before mainnet.
+      - Get this audited before putting real liquidity behind it.
 */
 
 import {BaseHook} from "v4-periphery/src/utils/BaseHook.sol";
@@ -35,6 +44,11 @@ import {SwapParams} from "v4-core/src/types/PoolOperation.sol";
 
 interface IDividendAllTokenHookCallback {
     function onSwapFeeCollected(bool isSell, uint256 marketingAmount, uint256 rewardAmount) external;
+}
+
+/// @dev Read-only status the hook checks before taxing any swap.
+interface IDividendAllTokenSwapStatus {
+    function inSwap() external view returns (bool);
 }
 
 interface IApprove {
@@ -51,14 +65,13 @@ contract DividendAllHook is BaseHook {
     address public immutable token;
     address public owner;
 
-    // Buy/Sell Fee
     uint256 public buyMarketingBps;
     uint256 public buyRewardBps;
     uint256 public sellMarketingBps;
     uint256 public sellRewardBps;
 
     uint256 public constant BPS_DENOMINATOR = 10000;
-    uint256 public constant MAX_TAX_BPS = 2500; // 25%
+    uint256 public constant MAX_TAX_BPS = 2500; // 25% per side, sanity cap
 
     modifier onlyOwner() {
         require(msg.sender == owner, "not owner");
@@ -129,6 +142,12 @@ contract DividendAllHook is BaseHook {
         SwapParams calldata params,
         bytes calldata
     ) internal override returns (bytes4, BeforeSwapDelta, uint24) {
+        // Bypass entirely while the token contract is running its own
+        // reward-conversion swap through this same pool.
+        if (IDividendAllTokenSwapStatus(token).inSwap()) {
+            return (BaseHook.beforeSwap.selector, BeforeSwapDeltaLibrary.ZERO_DELTA, 0);
+        }
+
         bool tokenIsCurrency0 = Currency.unwrap(key.currency0) == token;
         bool tokenIsCurrency1 = Currency.unwrap(key.currency1) == token;
         if (!tokenIsCurrency0 && !tokenIsCurrency1) {
@@ -137,15 +156,11 @@ contract DividendAllHook is BaseHook {
 
         bool tokenIsInput = (params.zeroForOne && tokenIsCurrency0) || (!params.zeroForOne && tokenIsCurrency1);
         if (!tokenIsInput) {
-            // This is the buy case — handled in _afterSwap instead.
+            // Buy case — handled in _afterSwap instead.
             return (BaseHook.beforeSwap.selector, BeforeSwapDeltaLibrary.ZERO_DELTA, 0);
         }
         if (!params.amountSpecified.isExactInput()) {
-            // TODO: exact-output sells need the tax computed differently
             revert ExactOutputNotAllowed();
-            
-            // (amount isn't known until the swap resolves) — not handled here.
-            // return (BaseHook.beforeSwap.selector, BeforeSwapDeltaLibrary.ZERO_DELTA, 0);
         }
 
         uint256 totalBps = sellMarketingBps + sellRewardBps;
@@ -182,6 +197,10 @@ contract DividendAllHook is BaseHook {
         BalanceDelta delta,
         bytes calldata
     ) internal override returns (bytes4, int128) {
+        if (IDividendAllTokenSwapStatus(token).inSwap()) {
+            return (BaseHook.afterSwap.selector, 0);
+        }
+
         bool tokenIsCurrency0 = Currency.unwrap(key.currency0) == token;
         bool tokenIsCurrency1 = Currency.unwrap(key.currency1) == token;
         if (!tokenIsCurrency0 && !tokenIsCurrency1) {
@@ -198,9 +217,8 @@ contract DividendAllHook is BaseHook {
             return (BaseHook.afterSwap.selector, 0);
         }
 
-        // Output amount the trader is owed on the `token` leg.
         int128 tokenDelta = tokenIsCurrency0 ? delta.amount0() : delta.amount1();
-        if (tokenDelta <= 0) return (BaseHook.afterSwap.selector, 0); // nothing owed to trader on this leg
+        if (tokenDelta <= 0) return (BaseHook.afterSwap.selector, 0);
 
         uint256 amountOut = uint256(uint128(tokenDelta));
         uint256 totalTax = amountOut * totalBps / BPS_DENOMINATOR;
@@ -215,7 +233,6 @@ contract DividendAllHook is BaseHook {
         IApprove(token).approve(token, totalTax);
         IDividendAllTokenHookCallback(token).onSwapFeeCollected(false, marketingAmount, rewardAmount);
 
-        // Reduce what the swapper receives by totalTax (positive value = hook keeps it).
         return (BaseHook.afterSwap.selector, int128(int256(totalTax)));
     }
 }
