@@ -154,16 +154,26 @@ contract DividendAllTokenV4 is IERC20, DividendAllOwnable {
     address public permit2;
     address public weth;
 
-    // Per-hop pool params. Hop 1 is the pool you actually created
-    // (project token / WETH). Hop 2 is whatever WETH/USDG pool you're
-    // routing the second leg through.
+    // Per-hop pool params.
+    //
+    // Hop 1 (project token / WETH) deliberately has NO stored hooks field.
+    // That pool's hook IS `hook` (your DividendAllHook) — the same address
+    // already tracked via setHook(). Storing a second, separately-set copy
+    // here would let it drift out of sync with the real pool (wrong hook
+    // address -> PathKey resolves to a different, uninitialized poolId ->
+    // revert) or with a future setHook() change. hop1's hook is read live
+    // from `hook` at swap time instead; see _executeRouterSwap().
+    //
+    // Hop 2 (WETH / USDG) is a separate pool that isn't necessarily tied
+    // to your hook, so its hooks address is configured explicitly here
+    // (address(0) if that pool has no hook).
     struct HopConfig {
         uint24 fee;
         int24 tickSpacing;
-        address hooks; // address(0) if the pool has no hook
     }
-    HopConfig public hopTokenToWeth;
+    HopConfig public hopTokenToWeth;         // fee/tickSpacing only — hook is read from `hook`
     HopConfig public hopWethToUsdg;
+    address public hopWethToUsdgHooks;       // hooks contract for the WETH/USDG pool, or address(0)
     bool public swapPathSet;
 
     mapping(address => bool) public isKeeper;
@@ -189,7 +199,7 @@ contract DividendAllTokenV4 is IERC20, DividendAllOwnable {
     event RewardProcessFailedEvent(bytes reason);
     event SwapFeeCollected(bool indexed isSell, uint256 marketingAmount, uint256 rewardAmount);
     event RouterInfraSet(address universalRouter, address permit2, address weth);
-    event SwapPathSet(uint24 feeTokenWeth, int24 tickSpacingTokenWeth, address hooksTokenWeth, uint24 feeWethUsdg, int24 tickSpacingWethUsdg, address hooksWethUsdg);
+    event SwapPathSet(uint24 feeTokenWeth, int24 tickSpacingTokenWeth, uint24 feeWethUsdg, int24 tickSpacingWethUsdg, address hooksWethUsdg);
     event KeeperUpdated(address indexed keeper, bool allowed);
     event TradingEnabled(bool indexed enabled, uint256 timestamp);
 
@@ -359,20 +369,25 @@ contract DividendAllTokenV4 is IERC20, DividendAllOwnable {
     }
 
     /// @notice Configure the two-hop route: project token -> WETH -> USDG.
-    /// Pass the fee/tickSpacing/hooks exactly as used when each pool was
-    /// initialized. hooksX = address(0) for a hookless pool.
+    /// Pass fee/tickSpacing exactly as used when each pool was
+    /// initialized. hop 1's hook is NOT a parameter here — it's always
+    /// read live from `hook` (see comment on HopConfig above), so `hook`
+    /// must already be set via setHook() before this is called, and the
+    /// token/WETH pool must actually have been initialized with that same
+    /// hook address. hooksWethUsdg = address(0) if that pool has no hook.
     function setSwapPath(
         uint24 feeTokenWeth,
         int24 tickSpacingTokenWeth,
-        address hooksTokenWeth,
         uint24 feeWethUsdg,
         int24 tickSpacingWethUsdg,
         address hooksWethUsdg
     ) external onlyOwner {
-        hopTokenToWeth = HopConfig(feeTokenWeth, tickSpacingTokenWeth, hooksTokenWeth);
-        hopWethToUsdg = HopConfig(feeWethUsdg, tickSpacingWethUsdg, hooksWethUsdg);
+        if (hook == address(0)) revert InvalidState(); // set the hook first — hop 1 depends on it
+        hopTokenToWeth = HopConfig(feeTokenWeth, tickSpacingTokenWeth);
+        hopWethToUsdg = HopConfig(feeWethUsdg, tickSpacingWethUsdg);
+        hopWethToUsdgHooks = hooksWethUsdg;
         swapPathSet = true;
-        emit SwapPathSet(feeTokenWeth, tickSpacingTokenWeth, hooksTokenWeth, feeWethUsdg, tickSpacingWethUsdg, hooksWethUsdg);
+        emit SwapPathSet(feeTokenWeth, tickSpacingTokenWeth, feeWethUsdg, tickSpacingWethUsdg, hooksWethUsdg);
     }
 
     /// @notice Authorize/revoke a keeper bot wallet to call processRewardSwap().
@@ -571,19 +586,21 @@ contract DividendAllTokenV4 is IERC20, DividendAllOwnable {
     /// input token (pulled from us via Permit2), TAKE_ALL pulls the USDG
     /// output back to us.
     function _executeRouterSwap(uint256 amountIn, uint256 minUsdgOut) internal {
+        if (hook == address(0)) revert InvalidState();
+
         PathKey[] memory path = new PathKey[](2);
         path[0] = PathKey({
             intermediateCurrency: Currency.wrap(weth),
             fee: hopTokenToWeth.fee,
             tickSpacing: hopTokenToWeth.tickSpacing,
-            hooks: IHooks(hopTokenToWeth.hooks),
+            hooks: IHooks(hook), // must match the actual token/WETH pool's hook — see HopConfig comment
             hookData: bytes("")
         });
         path[1] = PathKey({
             intermediateCurrency: Currency.wrap(dividendToken),
             fee: hopWethToUsdg.fee,
             tickSpacing: hopWethToUsdg.tickSpacing,
-            hooks: IHooks(hopWethToUsdg.hooks),
+            hooks: IHooks(hopWethToUsdgHooks),
             hookData: bytes("")
         });
 

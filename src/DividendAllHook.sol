@@ -159,9 +159,12 @@ contract DividendAllHook is BaseHook {
             // Buy case — handled in _afterSwap instead.
             return (BaseHook.beforeSwap.selector, BeforeSwapDeltaLibrary.ZERO_DELTA, 0);
         }
-        if (!params.amountSpecified.isExactInput()) {
+        if (params.amountSpecified < 0) {
             revert ExactOutputNotAllowed();
         }
+        // if (!params.amountSpecified.isExactInput()) {
+        //     revert ExactOutputNotAllowed();
+        // }
 
         uint256 totalBps = sellMarketingBps + sellRewardBps;
         if (totalBps == 0) {

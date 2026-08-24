@@ -5,7 +5,16 @@
   "lib/hookmate": {
     "rev": "33408fbc15e083eb0bc4205fa37cb6ba0a926f44"
   },
+  "lib/permit2": {
+    "rev": "cc56ad0f3439c502c246fc5cfcc3db92bb8b7219"
+  },
   "lib/uniswap-hooks": {
     "rev": "e59fe72c110c3862eec9b332530dce49ca506bbb"
+  },
+  "lib/universal-router": {
+    "tag": {
+      "name": "2.2.0",
+      "rev": "020e1b786ad9a6bad924874752167934734ad1e1"
+    }
   }
 }
