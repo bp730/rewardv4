@@ -142,6 +142,10 @@ contract DividendAllHook is BaseHook {
         SwapParams calldata params,
         bytes calldata
     ) internal override returns (bytes4, BeforeSwapDelta, uint24) {
+        if (params.amountSpecified >= 0) {
+            revert ExactOutputNotAllowed();
+        }
+
         // Bypass entirely while the token contract is running its own
         // reward-conversion swap through this same pool.
         if (IDividendAllTokenSwapStatus(token).inSwap()) {
@@ -159,12 +163,6 @@ contract DividendAllHook is BaseHook {
             // Buy case — handled in _afterSwap instead.
             return (BaseHook.beforeSwap.selector, BeforeSwapDeltaLibrary.ZERO_DELTA, 0);
         }
-        if (params.amountSpecified < 0) {
-            revert ExactOutputNotAllowed();
-        }
-        // if (!params.amountSpecified.isExactInput()) {
-        //     revert ExactOutputNotAllowed();
-        // }
 
         uint256 totalBps = sellMarketingBps + sellRewardBps;
         if (totalBps == 0) {
@@ -220,11 +218,15 @@ contract DividendAllHook is BaseHook {
             return (BaseHook.afterSwap.selector, 0);
         }
 
-        int128 tokenDelta = tokenIsCurrency0 ? delta.amount0() : delta.amount1();
-        if (tokenDelta <= 0) return (BaseHook.afterSwap.selector, 0);
+        bool outputIsToken0 = params.zeroForOne ? false : true;
+        int256 outputAmount = outputIsToken0 ? delta.amount0() : delta.amount1();
+        if (outputAmount <= 0) {
+            return (BaseHook.afterSwap.selector, 0);
+        }
 
-        uint256 amountOut = uint256(uint128(tokenDelta));
+        uint256 amountOut = uint256(outputAmount);
         uint256 totalTax = amountOut * totalBps / BPS_DENOMINATOR;
+        require(totalTax <= ((uint256(1) << 127) - 1), "fee too large");
         if (totalTax == 0) return (BaseHook.afterSwap.selector, 0);
 
         uint256 marketingAmount = amountOut * buyMarketingBps / BPS_DENOMINATOR;

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.26;
+import {console} from "forge-std/console.sol";
+import {IERC20} from "forge-std/interfaces/IERC20.sol";
 
 import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
 import {CurrencyLibrary, Currency} from "@uniswap/v4-core/src/types/Currency.sol";
@@ -18,11 +20,17 @@ contract CreatePoolAndAddLiquidityScript is BaseScript, LiquidityHelpers {
 
     uint24 lpFee = 3000; // 0.30%
     int24 tickSpacing = 60;
-    uint160 startingPrice = 2 ** 96; // Starting price, sqrtPriceX96; floor(sqrt(1) * 2^96)
+    // uint160 startingPrice = 2 ** 96; // Starting price, sqrtPriceX96; floor(sqrt(1) * 2^96)
 
     // --- liquidity position configuration --- //
-    uint256 public token0Amount = 100e18;
-    uint256 public token1Amount = 100e18;
+    uint256 public token0Amount = 1e17; // 0.1 ETH
+    uint256 public token1Amount = 1e26; // 10 ^ 8
+    // Price: 1 ETH = 1000,000,000 tokens
+    // sqrtPrice = sqrt(1/1,000,000) * 2^96
+    uint160 startingPrice = uint160(
+        sqrt(1_000_000_000) * 2**96
+    );
+
 
     // range of the position, must be a multiple of tickSpacing
     int24 tickLower;
@@ -78,6 +86,8 @@ contract CreatePoolAndAddLiquidityScript is BaseScript, LiquidityHelpers {
 
         vm.startBroadcast();
         tokenApprovals();
+        // Add a small delay between transactions
+        vm.sleep(2000); // 2 second delay
 
         // Multicall to atomically create pool & add liquidity
         positionManager.multicall{value: valueToPass}(params);
